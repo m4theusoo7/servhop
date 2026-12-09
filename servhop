@@ -2,65 +2,39 @@ local HttpService = game:GetService("HttpService")
 local TeleportService = game:GetService("TeleportService")
 local Players = game:GetService("Players")
 
+local LocalPlayer = Players.LocalPlayer
 local PlaceID = game.PlaceId
 local JobID = game.JobId
-local LocalPlayer = Players.LocalPlayer
 
-local MaxPlayersAllowed = 3
-local MaxPages = 4
+local MaxPlayers = 4 -- Aumente para 5 ou 6 se os servidores menores estiverem restritos
 
-local function getCandidateServers()
+local function Hop()
 	local cursor = ""
-	local candidates = {}
-	local seen = {}
+	local servers = {}
 
-	for _ = 1, MaxPages do
+	for _ = 1, 5 do
 		local url = string.format(
 			"https://games.roblox.com/v1/games/%d/servers/Public?sortOrder=Asc&limit=100&cursor=%s",
 			PlaceID,
 			HttpService:UrlEncode(cursor)
 		)
 
-		local ok, response = pcall(function()
+		local ok, raw = pcall(function()
 			return game:HttpGet(url)
 		end)
 
-		if not ok or not response then
-			warn("Falha ao consultar a API de servidores.")
-			break
-		end
+		if not ok or not raw then break end
 
-		local decodeOk, data = pcall(function()
-			return HttpService:JSONDecode(response)
+		local decodedOk, data = pcall(function()
+			return HttpService:JSONDecode(raw)
 		end)
 
-		if not decodeOk or type(data) ~= "table" or type(data.data) ~= "table" then
-			warn("Resposta invalida da API de servidores.")
-			break
-		end
+		if not decodedOk or not data or not data.data then break end
 
-		for _, server in ipairs(data.data) do
-			local id = server.id
-			local playing = server.playing
-			local maxPlayers = server.maxPlayers or 12
-
-			local isValid =
-				type(id) == "string"
-				and id ~= ""
-				and id ~= JobID
-				and not seen[id]
-				and type(playing) == "number"
-				and playing > 0
-				and playing <= MaxPlayersAllowed
-				and playing < maxPlayers
-				and server.vipServerId == nil
-
-			if isValid then
-				seen[id] = true
-				table.insert(candidates, {
-					id = id,
-					playing = playing
-				})
+		for _, s in ipairs(data.data) do
+			-- Ignora servidores com 1 jogador preso (muitas vezes são instâncias fechando que dão erro 773)
+			if s.id and s.id ~= JobID and s.playing and s.playing >= 2 and s.playing <= MaxPlayers and s.playing < (s.maxPlayers or 12) then
+				table.insert(servers, s)
 			end
 		end
 
@@ -71,57 +45,43 @@ local function getCandidateServers()
 		end
 	end
 
-	-- Ordena do menor número de jogadores para o maior
-	table.sort(candidates, function(a, b)
+	table.sort(servers, function(a, b)
 		return a.playing < b.playing
 	end)
 
-	return candidates
-end
-
-local function ServerHopLow()
-	local candidates = getCandidateServers()
-
-	if #candidates == 0 then
-		warn("Nenhum servidor publico valido com ate " .. MaxPlayersAllowed .. " jogadores encontrado.")
+	if #servers == 0 then
+		-- Fallback: se não achar com 2..MaxPlayers, deixa o próprio Roblox escolher um servidor público normal
+		warn("Nenhum servidor filtrado disponivel. Usando teleporte padrao do Roblox...")
+		TeleportService:Teleport(PlaceID, LocalPlayer)
 		return
 	end
 
-	local index = 1
-	local conn
+	local idx = 1
+	local failConn
 
-	local function tryNext()
-		if index > #candidates then
-			if conn then conn:Disconnect() end
-			warn("Todos os servidores candidatos falharam (possivel erro 773/772). Tente rodar novamente.")
+	local function attempt()
+		if idx > #servers then
+			if failConn then failConn:Disconnect() end
+			warn("Servidores especificos falharam (773). Redirecionando para servidor padrao...")
+			TeleportService:Teleport(PlaceID, LocalPlayer)
 			return
 		end
 
-		local target = candidates[index]
-		index += 1
-
-		print(string.format("Tentando servidor %s (%d/%d candidatos, %d jogador(es))...", target.id, index - 1, #candidates, target.playing))
-
-		local ok, err = pcall(function()
-			TeleportService:TeleportToPlaceInstance(PlaceID, target.id, LocalPlayer)
-		end)
-
-		if not ok then
-			warn("Erro ao iniciar teleporte: " .. tostring(err))
-			task.wait(1)
-			tryNext()
-		end
+		local chosen = servers[idx]
+		idx += 1
+		print("Entrando no servidor:", chosen.id, "| Jogadores:", chosen.playing)
+		TeleportService:TeleportToPlaceInstance(PlaceID, chosen.id, LocalPlayer)
 	end
 
-	conn = TeleportService.TeleportInitFailed:Connect(function(player, teleportResult, errorMessage)
-		if player == LocalPlayer then
-			warn("Falha no teleporte (" .. tostring(teleportResult) .. "): " .. tostring(errorMessage))
-			task.wait(1)
-			tryNext()
+	failConn = TeleportService.TeleportInitFailed:Connect(function(plr, result, msg)
+		if plr == LocalPlayer then
+			warn("Erro 773/Falha no ID anterior, tentando proximo servidor...", result, msg)
+			task.wait(1.2)
+			attempt()
 		end
 	end)
 
-	tryNext()
+	attempt()
 end
 
-ServerHopLow()
+Hop()
