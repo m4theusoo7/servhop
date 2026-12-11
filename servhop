@@ -1,131 +1,179 @@
 local Players = game:GetService("Players")
 local TweenService = game:GetService("TweenService")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local RunService = game:GetService("RunService")
 local Workspace = game:GetService("Workspace")
 
 local LocalPlayer = Players.LocalPlayer
 local CommF = ReplicatedStorage:WaitForChild("Remotes"):WaitForChild("CommF_")
 
--- Coordenadas de fallback por Sea caso o modelo do NPC ainda não esteja carregado na memória
-local FallbackCFrames = {
-	[2753915549] = CFrame.new(-5384.5, 788.0, -2625.5), -- First Sea (Skylands - Mad Scientist)
-	[4442272183] = CFrame.new(-498.0, 73.0, 298.0),    -- Second Sea (Kingdom of Rose)
-	[7449423635] = CFrame.new(-5032.0, 315.0, -3015.0) -- Third Sea (Castle on the Sea)
-}
-
-local function GetCharacter()
+local function GetChar()
 	local char = LocalPlayer.Character or LocalPlayer.CharacterAdded:Wait()
-	local hrp = char:WaitForChild("HumanoidRootPart")
-	local hum = char:WaitForChild("Humanoid")
-	return char, hrp, hum
+	return char, char:WaitForChild("HumanoidRootPart"), char:WaitForChild("Humanoid")
 end
 
 local function HasElectro()
-	-- Verifica na mochila ou equipado no personagem
-	if LocalPlayer.Backpack:FindFirstChild("Electro") then
-		return true
-	end
-	if LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("Electro") then
-		return true
-	end
-	return false
+	return LocalPlayer.Backpack:FindFirstChild("Electro") ~= nil
+		or (LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("Electro") ~= nil)
 end
 
-local function FindMadScientistCFrame()
-	-- Procura o NPC carregado no Workspace ou na pasta NPCs
-	local searchFolders = {Workspace, Workspace:FindFirstChild("NPCs")}
-	for _, folder in ipairs(searchFolders) do
-		if folder then
-			for _, obj in ipairs(folder:GetDescendants()) do
-				if obj:IsA("Model") and obj.Name == "Mad Scientist" then
-					local root = obj:FindFirstChild("HumanoidRootPart") or obj:FindFirstChild("Head")
-					if root then
-						return root.CFrame * CFrame.new(0, 0, 3)
-					end
-				end
-			end
-		end
+local function TweenTo(targetCF, speed)
+	local _, hrp, hum = GetChar()
+	if not hrp or hum.Health <= 0 then return end
+
+	local dist = (hrp.Position - targetCF.Position).Magnitude
+	if dist < 4 then
+		hrp.CFrame = targetCF
+		return
 	end
-	return FallbackCFrames[game.PlaceId]
-end
 
-local function SmoothMoveTo(targetCFrame)
-	local _, hrp, hum = GetCharacter()
-	if not hrp or not hum or hum.Health <= 0 then return false end
-
-	-- Noclip temporário durante o voo para não travar nas nuvens/pedras de Skylands
-	local noclipConn
-	noclipConn = game:GetService("RunService").Stepped:Connect(function()
+	local noclip = RunService.Stepped:Connect(function()
 		if LocalPlayer.Character then
-			for _, part in ipairs(LocalPlayer.Character:GetDescendants()) do
-				if part:IsA("BasePart") then
-					part.CanCollide = false
-				end
+			for _, p in ipairs(LocalPlayer.Character:GetDescendants()) do
+				if p:IsA("BasePart") then p.CanCollide = false end
 			end
 		end
 	end)
-
-	local distance = (hrp.Position - targetCFrame.Position).Magnitude
-	local speed = 320 -- Velocidade segura contra pull-back
-	local duration = math.max(distance / speed, 0.2)
 
 	local tween = TweenService:Create(
 		hrp,
-		TweenInfo.new(duration, Enum.EasingStyle.Linear),
-		{CFrame = targetCFrame}
+		TweenInfo.new(dist / (speed or 320), Enum.EasingStyle.Linear),
+		{CFrame = targetCF}
 	)
-
 	tween:Play()
 	tween.Completed:Wait()
-
-	if noclipConn then
-		noclipConn:Disconnect()
-	end
-
-	return true
+	noclip:Disconnect()
 end
 
-local function AutoGetElectro()
+-- Procura o Cientista Maluco no mapa
+local function FindMadScientist()
+	for _, obj in ipairs(Workspace:GetDescendants()) do
+		if obj:IsA("Model") and (obj.Name == "Mad Scientist" or obj.Name == "Cientista Maluco") then
+			local root = obj:FindFirstChild("HumanoidRootPart") or obj:FindFirstChild("Head")
+			if root then
+				return root.CFrame * CFrame.new(0, 0, 3)
+			end
+		end
+	end
+	return CFrame.new(-5384.5, 788.0, -2625.5)
+end
+
+-- Procura nuvens escuras / de tempestade no Workspace (Update 30)
+local function FindDarkClouds()
+	local clouds = {}
+	local keywords = {"storm", "darkcloud", "thunder", "lightning", "tempest", "nuvem", "cloud"}
+
+	for _, obj in ipairs(Workspace:GetDescendants()) do
+		if obj:IsA("BasePart") then
+			local nameLower = string.lower(obj.Name)
+			local parentLower = obj.Parent and string.lower(obj.Parent.Name) or ""
+
+			local isCloudName = false
+			for _, kw in ipairs(keywords) do
+				if string.find(nameLower, kw) or string.find(parentLower, kw) then
+					isCloudName = true
+					break
+				end
+			end
+
+			-- Filtra nuvens escuras (cor escura/cinza-chumbo) ou partes com TouchInterest/ParticleEmitter de raio
+			if isCloudName then
+				local c = obj.Color
+				local isDark = (c.R < 0.45 and c.G < 0.45 and c.B < 0.5)
+				local hasTouch = obj:FindFirstChildOfClass("TouchTransmitter") ~= nil
+				local hasEffect = obj:FindFirstChildOfClass("ParticleEmitter") ~= nil or obj:FindFirstChildOfClass("PointLight") ~= nil
+
+				if isDark or hasTouch or (hasEffect and obj.Size.Magnitude > 15) then
+					table.insert(clouds, obj)
+				end
+			end
+		end
+	end
+
+	return clouds
+end
+
+-- Atravessa a nuvem de ponta a ponta e ativa TouchInterest se existir
+local function PassThroughCloud(cloudPart)
+	local _, hrp = GetChar()
+	if not hrp or not cloudPart or not cloudPart.Parent then return end
+
+	print("[Electro v30] Nuvem escura detectada:", cloudPart:GetFullName())
+
+	local center = cloudPart.CFrame
+	local offset = math.max(cloudPart.Size.X, cloudPart.Size.Z, 20) * 0.6
+
+	-- Voa até um lado da nuvem e atravessa pelo centro até o outro lado
+	TweenTo(center * CFrame.new(-offset, 0, 0), 320)
+	task.wait(0.15)
+	TweenTo(center, 250)
+
+	-- Dispara firetouchinterest caso a nuvem use gatilho de toque
+	if type(firetouchinterest) == "function" then
+		pcall(function()
+			firetouchinterest(hrp, cloudPart, 0)
+			task.wait(0.1)
+			firetouchinterest(hrp, cloudPart, 1)
+		end)
+	end
+
+	task.wait(0.2)
+	TweenTo(center * CFrame.new(offset, 0, 0), 250)
+	task.wait(0.3)
+end
+
+-- Execução principal
+task.spawn(function()
 	if HasElectro() then
-		print("[AutoElectro] Voce ja esta com o estilo Electro equipado!")
+		print("[Electro v30] Voce ja possui o Electro equipado!")
 		return
 	end
 
-	-- Verifica saldo de Beli antes de viajar (apenas informativo, pois no Sea 2/3 pode ser reequipe gratuito)
-	local data = LocalPlayer:FindFirstChild("Data")
-	local beli = data and data:FindFirstChild("Beli") and data.Beli.Value or 0
-	print("[AutoElectro] Beli atual:", beli)
-
-	local targetCF = FindMadScientistCFrame()
-	if not targetCF then
-		warn("[AutoElectro] PlaceId nao reconhecido para localizar o Mad Scientist.")
-		return
-	end
-
-	print("[AutoElectro] Indo ate o Mad Scientist...")
-	SmoothMoveTo(targetCF)
+	-- 1. Fala/inicia interação com o Cientista Maluco para registrar a etapa
+	local sciCF = FindMadScientist()
+	print("[Electro v30] Indo falar com o Cientista Maluco...")
+	TweenTo(sciCF, 320)
+	task.wait(0.4)
+	pcall(function()
+		CommF:InvokeServer("BuyElectro")
+	end)
 	task.wait(0.4)
 
-	-- Revalida a posição exata do NPC agora que a área está carregada
-	local exactCF = FindMadScientistCFrame()
-	if exactCF then
-		SmoothMoveTo(exactCF)
-		task.wait(0.3)
+	-- 2. Procura e atravessa nuvens escuras até encontrar o raio / completar a etapa
+	print("[Electro v30] Procurando nuvem escura no mapa...")
+	local attempts = 0
+	local unlocked = false
+
+	while not unlocked and attempts < 30 do
+		attempts += 1
+		local clouds = FindDarkClouds()
+
+		if #clouds > 0 then
+			for _, cloud in ipairs(clouds) do
+				if cloud and cloud.Parent then
+					PassThroughCloud(cloud)
+				end
+			end
+
+			-- Volta no Cientista Maluco para testar se liberou a compra
+			sciCF = FindMadScientist()
+			TweenTo(sciCF, 320)
+			task.wait(0.4)
+			CommF:InvokeServer("BuyElectro")
+			task.wait(0.5)
+
+			if HasElectro() then
+				unlocked = true
+				print("[Electro v30] Sucesso! Raio encontrado e Electro comprado!")
+				break
+			end
+		else
+			print("[Electro v30] Nenhuma nuvem escura ativa no momento. Aguardando spawn... (" .. attempts .. "/30)")
+			task.wait(3)
+		end
 	end
 
-	-- Dispara o Remote oficial de compra/equipar do Electro
-	print("[AutoElectro] Solicitando compra/equipamento do Electro...")
-	local ok, result = pcall(function()
-		return CommF:InvokeServer("BuyElectro")
-	end)
-
-	task.wait(0.5)
-
-	if HasElectro() then
-		print("[AutoElectro] Sucesso! Electro adquirido e equipado.")
-	else
-		warn("[AutoElectro] Nao foi possivel equipar. Verifique se voce possui $500.000 de Beli. Retorno:", tostring(result))
+	if not unlocked then
+		warn("[Electro v30] Nao foi possivel concluir automaticamente. Se uma nuvem escura estiver visivel no ceu e o filtro nao pegou, rode o scanner abaixo para eu ver o nome exato dela.")
 	end
-end
-
-AutoGetElectro()
+end)
