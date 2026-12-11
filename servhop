@@ -1,87 +1,131 @@
-local HttpService = game:GetService("HttpService")
-local TeleportService = game:GetService("TeleportService")
 local Players = game:GetService("Players")
+local TweenService = game:GetService("TweenService")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local Workspace = game:GetService("Workspace")
 
 local LocalPlayer = Players.LocalPlayer
-local PlaceID = game.PlaceId
-local JobID = game.JobId
+local CommF = ReplicatedStorage:WaitForChild("Remotes"):WaitForChild("CommF_")
 
-local MaxPlayers = 4 -- Aumente para 5 ou 6 se os servidores menores estiverem restritos
+-- Coordenadas de fallback por Sea caso o modelo do NPC ainda não esteja carregado na memória
+local FallbackCFrames = {
+	[2753915549] = CFrame.new(-5384.5, 788.0, -2625.5), -- First Sea (Skylands - Mad Scientist)
+	[4442272183] = CFrame.new(-498.0, 73.0, 298.0),    -- Second Sea (Kingdom of Rose)
+	[7449423635] = CFrame.new(-5032.0, 315.0, -3015.0) -- Third Sea (Castle on the Sea)
+}
 
-local function Hop()
-	local cursor = ""
-	local servers = {}
+local function GetCharacter()
+	local char = LocalPlayer.Character or LocalPlayer.CharacterAdded:Wait()
+	local hrp = char:WaitForChild("HumanoidRootPart")
+	local hum = char:WaitForChild("Humanoid")
+	return char, hrp, hum
+end
 
-	for _ = 1, 5 do
-		local url = string.format(
-			"https://games.roblox.com/v1/games/%d/servers/Public?sortOrder=Asc&limit=100&cursor=%s",
-			PlaceID,
-			HttpService:UrlEncode(cursor)
-		)
+local function HasElectro()
+	-- Verifica na mochila ou equipado no personagem
+	if LocalPlayer.Backpack:FindFirstChild("Electro") then
+		return true
+	end
+	if LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("Electro") then
+		return true
+	end
+	return false
+end
 
-		local ok, raw = pcall(function()
-			return game:HttpGet(url)
-		end)
-
-		if not ok or not raw then break end
-
-		local decodedOk, data = pcall(function()
-			return HttpService:JSONDecode(raw)
-		end)
-
-		if not decodedOk or not data or not data.data then break end
-
-		for _, s in ipairs(data.data) do
-			-- Ignora servidores com 1 jogador preso (muitas vezes são instâncias fechando que dão erro 773)
-			if s.id and s.id ~= JobID and s.playing and s.playing >= 2 and s.playing <= MaxPlayers and s.playing < (s.maxPlayers or 12) then
-				table.insert(servers, s)
+local function FindMadScientistCFrame()
+	-- Procura o NPC carregado no Workspace ou na pasta NPCs
+	local searchFolders = {Workspace, Workspace:FindFirstChild("NPCs")}
+	for _, folder in ipairs(searchFolders) do
+		if folder then
+			for _, obj in ipairs(folder:GetDescendants()) do
+				if obj:IsA("Model") and obj.Name == "Mad Scientist" then
+					local root = obj:FindFirstChild("HumanoidRootPart") or obj:FindFirstChild("Head")
+					if root then
+						return root.CFrame * CFrame.new(0, 0, 3)
+					end
+				end
 			end
 		end
-
-		if data.nextPageCursor and data.nextPageCursor ~= "" then
-			cursor = data.nextPageCursor
-		else
-			break
-		end
 	end
+	return FallbackCFrames[game.PlaceId]
+end
 
-	table.sort(servers, function(a, b)
-		return a.playing < b.playing
+local function SmoothMoveTo(targetCFrame)
+	local _, hrp, hum = GetCharacter()
+	if not hrp or not hum or hum.Health <= 0 then return false end
+
+	-- Noclip temporário durante o voo para não travar nas nuvens/pedras de Skylands
+	local noclipConn
+	noclipConn = game:GetService("RunService").Stepped:Connect(function()
+		if LocalPlayer.Character then
+			for _, part in ipairs(LocalPlayer.Character:GetDescendants()) do
+				if part:IsA("BasePart") then
+					part.CanCollide = false
+				end
+			end
+		end
 	end)
 
-	if #servers == 0 then
-		-- Fallback: se não achar com 2..MaxPlayers, deixa o próprio Roblox escolher um servidor público normal
-		warn("Nenhum servidor filtrado disponivel. Usando teleporte padrao do Roblox...")
-		TeleportService:Teleport(PlaceID, LocalPlayer)
+	local distance = (hrp.Position - targetCFrame.Position).Magnitude
+	local speed = 320 -- Velocidade segura contra pull-back
+	local duration = math.max(distance / speed, 0.2)
+
+	local tween = TweenService:Create(
+		hrp,
+		TweenInfo.new(duration, Enum.EasingStyle.Linear),
+		{CFrame = targetCFrame}
+	)
+
+	tween:Play()
+	tween.Completed:Wait()
+
+	if noclipConn then
+		noclipConn:Disconnect()
+	end
+
+	return true
+end
+
+local function AutoGetElectro()
+	if HasElectro() then
+		print("[AutoElectro] Voce ja esta com o estilo Electro equipado!")
 		return
 	end
 
-	local idx = 1
-	local failConn
+	-- Verifica saldo de Beli antes de viajar (apenas informativo, pois no Sea 2/3 pode ser reequipe gratuito)
+	local data = LocalPlayer:FindFirstChild("Data")
+	local beli = data and data:FindFirstChild("Beli") and data.Beli.Value or 0
+	print("[AutoElectro] Beli atual:", beli)
 
-	local function attempt()
-		if idx > #servers then
-			if failConn then failConn:Disconnect() end
-			warn("Servidores especificos falharam (773). Redirecionando para servidor padrao...")
-			TeleportService:Teleport(PlaceID, LocalPlayer)
-			return
-		end
-
-		local chosen = servers[idx]
-		idx += 1
-		print("Entrando no servidor:", chosen.id, "| Jogadores:", chosen.playing)
-		TeleportService:TeleportToPlaceInstance(PlaceID, chosen.id, LocalPlayer)
+	local targetCF = FindMadScientistCFrame()
+	if not targetCF then
+		warn("[AutoElectro] PlaceId nao reconhecido para localizar o Mad Scientist.")
+		return
 	end
 
-	failConn = TeleportService.TeleportInitFailed:Connect(function(plr, result, msg)
-		if plr == LocalPlayer then
-			warn("Erro 773/Falha no ID anterior, tentando proximo servidor...", result, msg)
-			task.wait(1.2)
-			attempt()
-		end
+	print("[AutoElectro] Indo ate o Mad Scientist...")
+	SmoothMoveTo(targetCF)
+	task.wait(0.4)
+
+	-- Revalida a posição exata do NPC agora que a área está carregada
+	local exactCF = FindMadScientistCFrame()
+	if exactCF then
+		SmoothMoveTo(exactCF)
+		task.wait(0.3)
+	end
+
+	-- Dispara o Remote oficial de compra/equipar do Electro
+	print("[AutoElectro] Solicitando compra/equipamento do Electro...")
+	local ok, result = pcall(function()
+		return CommF:InvokeServer("BuyElectro")
 	end)
 
-	attempt()
+	task.wait(0.5)
+
+	if HasElectro() then
+		print("[AutoElectro] Sucesso! Electro adquirido e equipado.")
+	else
+		warn("[AutoElectro] Nao foi possivel equipar. Verifique se voce possui $500.000 de Beli. Retorno:", tostring(result))
+	end
 end
 
-Hop()
+AutoGetElectro()
